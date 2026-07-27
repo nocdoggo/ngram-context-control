@@ -72,13 +72,39 @@ copy, so you can hold us to it:
 No actuator, controller, loss or curriculum that the paper evaluates has been
 modified.
 
+### Release commitment
+
+Our team maintains this framework under **rolling development**: the paper
+documents one milestone on a line of work that continues on its own cadence, and
+this repository is cut from that line rather than assembled for the submission.
+
+We are committed to releasing the work in full and in the open. On acceptance —
+and in any case **by the end of this conference cycle, regardless of outcome** —
+we will publish:
+
+- the complete training and evaluation stack, including the distributed trainer,
+  the data pipeline, and the diagnostics suite;
+- every configuration, run log, and analysis script needed to regenerate each
+  figure and table in the paper;
+- trained **checkpoints and weights** at each evaluated scale.
+
+That release will be deposited under a DOI-bearing archive (Zenodo / Software
+Heritage) in addition to a git remote, so the artifact stays retrievable
+independently of any hosting account. In the vocabulary of the ACM artifact
+review criteria, the present repository is intended to be *documented*,
+*consistent* with the paper's method section, and *exercisable* on a laptop; the
+full release is what makes it *complete*.
+
+We would rather be judged on what is checkable. Where this README states
+something about the architecture, there is a command in it that verifies the
+statement against a real forward pass, and a test that fails if the two diverge.
+
 ### Rolling development
 
-This project is under active development, and the paper describes a snapshot of
-a tree that is still moving. **Some of what is in this repo is ahead of the
-paper** — it exists because we kept working on the framework after submission,
-and we would rather ship it than pretend the work stopped. Three consequences
-you'll see in the code:
+Because development is continuous, **some of what is in this repo is ahead of
+the paper**. We have chosen to include that work, clearly marked, rather than
+ship a repository that misrepresents where the project currently stands. Three
+consequences you'll see in the code:
 
 - **Parts of the repo are newer than the paper.** The dense-backbone path
   (`src/dense_longitudinal/`, `src/certainty_source/`), the architecture
@@ -100,11 +126,11 @@ you'll see in the code:
 
 ### Ahead of the paper: work in progress included here
 
-These three are active development. They are included because two of them speak
-directly to questions about the paper that are easier to answer with runnable
-code than with prose, and because the third is where the project is going next.
-Treat them as a preview, not as results — none of them is evaluated in the
-paper.
+These three are current work from the same line of development. Two of them
+answer questions about the architecture more directly than prose can, and the
+third is where the project goes next. Treat them as engineering that is
+available to inspect and run, not as results — none of them is evaluated in
+the paper, and nothing the paper reports depends on them.
 
 **1. The framework on a dense (non-N-gram) Transformer.**
 `LongitudinalAttentionLayer` never referenced the N-gram branch — it consumes a
