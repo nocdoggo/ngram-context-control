@@ -46,9 +46,14 @@ class LongitudinalConfig(TransformerConfig):
     use_entropy_controller: bool = False
     entropy_eps: float = 1e-8
 
-    # Embedding Re-injection (CCEI)
+    # Embedding Re-injection (CCEI, called LocalRecall in the paper)
     use_embedding_reinjection: bool = False
     reinjection_alpha_max: float = 0.5
+    # Where the recalled embedding goes. "residual" (default) makes the
+    # re-injected state the base of the residual update, so it propagates to
+    # layer l+1; "attention_only" feeds it to the attention sub-layer alone and
+    # leaves the residual stream untouched. See LongitudinalAttentionLayer.
+    recall_mode: str = "residual"
 
     # Weight tying
     tie_weights: bool = True
@@ -69,6 +74,11 @@ class LongitudinalConfig(TransformerConfig):
     def __post_init__(self) -> None:
         super().__post_init__()
         assert self.d_u > 0, "d_u must be positive"
+        if self.recall_mode not in ("residual", "attention_only"):
+            raise ValueError(
+                "recall_mode must be 'residual' or 'attention_only', "
+                f"got {self.recall_mode!r}"
+            )
         if self.entropy_mode not in ("lse_proxy", "exact"):
             raise ValueError(
                 f"entropy_mode must be 'lse_proxy' or 'exact', "

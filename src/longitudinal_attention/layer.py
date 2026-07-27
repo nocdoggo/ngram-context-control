@@ -42,6 +42,7 @@ class LongitudinalAttentionLayer(nn.Module):
         self.use_depth_gate = config.use_depth_gate
         self.use_embedding_reinjection = config.use_embedding_reinjection
         self.use_dense_connections = config.use_dense_connections
+        self.recall_mode = config.recall_mode
 
         # CCDC (only for layers > 0, conditional on layer_idx)
         self.ccdc: CertaintyConditionedDenseConnections | None = None
@@ -146,8 +147,26 @@ class LongitudinalAttentionLayer(nn.Module):
             hidden = ccdc_out.combined_input
             dense_weights = ccdc_out.dense_weights
 
-        # Step 0b: CCEI — embedding re-injection (before SpanCtrl)
+        # Step 0b: CCEI / LocalRecall — embedding re-injection (before SpanCtrl)
+        #
+        # Where the recalled state goes is a substantive design question, so
+        # ``recall_mode`` makes both readings explicit rather than implicit:
+        #
+        #   "residual"       (default, and what the paper evaluates) — the
+        #       re-injected state REPLACES the hidden state. It becomes the base
+        #       of the residual update below and therefore propagates into layer
+        #       l+1. This is the variant that can counteract attenuation, since
+        #       attenuation is a property of the residual stream.
+        #   "attention_only" — the re-injected state is used solely as the
+        #       attention sub-layer's input. The residual base stays un-recalled,
+        #       so nothing of e_0 is carried forward beyond its effect on
+        #       AttnOut. Provided as an ablation of the mechanism.
+        #
+        # ``recalled`` is the attention input; ``hidden`` is the residual base.
+        # In "residual" mode they are the same tensor, so that path is
+        # bit-identical to a version without this branch.
         injection_rate = None
+        recalled = hidden
         if self.use_embedding_reinjection:
             if embedding is None or layer_idx is None:
                 raise ValueError(
@@ -157,8 +176,12 @@ class LongitudinalAttentionLayer(nn.Module):
             reinj_out = self.embedding_reinjection(
                 hidden, embedding, certainty, layer_idx,
             )
-            hidden = reinj_out.hidden
             injection_rate = reinj_out.injection_rate
+            if self.recall_mode == "residual":
+                hidden = reinj_out.hidden
+                recalled = hidden
+            else:  # "attention_only"
+                recalled = reinj_out.hidden
 
         # --- NEW: Skip Check (between CCEI and SpanCtrl) ---
         skip_out = None
@@ -197,24 +220,24 @@ class LongitudinalAttentionLayer(nn.Module):
         if self.use_pid_controller:
             if self.config.entropy_mode == "exact":
                 attn_out, entropy_signal = self.attn(
-                    self.attn_norm(hidden),
+                    self.attn_norm(recalled),
                     attn_mask=attn_mask, attn_bias=attn_bias,
                     return_exact_entropy=True,
                 )
             else:
                 attn_out, entropy_signal = self.attn(
-                    self.attn_norm(hidden),
+                    self.attn_norm(recalled),
                     attn_mask=attn_mask, attn_bias=attn_bias,
                     return_lse=True,
                 )
         elif self.use_entropy_controller:
             attn_out, per_head_entropy = self.attn(
-                self.attn_norm(hidden), attn_mask=attn_mask, attn_bias=attn_bias,
+                self.attn_norm(recalled), attn_mask=attn_mask, attn_bias=attn_bias,
                 return_entropy=True, entropy_eps=self.entropy_controller.eps,
             )
         else:
             attn_out = self.attn(
-                self.attn_norm(hidden), attn_mask=attn_mask, attn_bias=attn_bias,
+                self.attn_norm(recalled), attn_mask=attn_mask, attn_bias=attn_bias,
             )
 
         # Step 3.5: Certainty enrichment (PID or AEC)

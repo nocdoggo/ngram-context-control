@@ -44,31 +44,48 @@ sitting.
 
 ### Fidelity: how much of this is the real thing
 
-Every module under `src/` that implements the method is **byte-identical** to
-our working tree. We did not write a tidied-up "paper version" — this is the
-code the experiments run on. The complete list of differences, so you can hold
-us to it:
+Every module implementing what the paper evaluates is a **verbatim copy** of our
+working tree. We did not write a tidied-up "paper version" — this is the code
+the experiments run on. The complete list of everything that is *not* a verbatim
+copy, so you can hold us to it:
 
+- `src/longitudinal_attention/layer.py`, `config.py` — added the `recall_mode`
+  field described below. Its default reproduces the previous behaviour exactly:
+  in `"residual"` mode the attention input and the residual base are the same
+  tensor, so that path is bit-identical to the code without the branch.
 - `src/experiment/config.py` — one added docstring paragraph noting that the
   distributed / mixed-precision / resilience fields belong to the production
   trainer, which isn't shipped here.
 - `src/experiment/ablations.py` — removed one unused large-scale architecture
   preset. No ablation rung was added, removed, or altered.
-- `src/experiment/__init__.py` — new; re-exports the ablation factories. The
-  original also imports the trainer and dataset modules that aren't in this
-  release.
-- `examples/train_demo.py` — new, written for this release.
+- `src/experiment/__init__.py` — new; re-exports the ablation factories and the
+  complexity ladder. The original also imports the trainer and dataset modules
+  that aren't in this release.
+- `examples/train_demo.py`, `examples/architecture_spec.py` — new, written for
+  this release.
+- `src/certainty_source/`, `src/dense_longitudinal/`, `src/introspection/`,
+  `src/experiment/complexity_ladder.py` — new work, *ahead of the paper*; see
+  below. Nothing the paper reports depends on them.
 - `LICENSE` — the copyright line reads "The Longitudinal Attention Authors"
   while the paper is under double-blind review.
 
-Everything else — all twelve method packages and all twenty-seven test files —
-is a verbatim copy. A `diff -r` against the full release will show exactly this.
+No actuator, controller, loss or curriculum that the paper evaluates has been
+modified.
 
 ### Rolling development
 
 This project is under active development, and the paper describes a snapshot of
-a tree that is still moving. Two consequences you'll see in the code:
+a tree that is still moving. **Some of what is in this repo is ahead of the
+paper** — it exists because we kept working on the framework after submission,
+and we would rather ship it than pretend the work stopped. Three consequences
+you'll see in the code:
 
+- **Parts of the repo are newer than the paper.** The dense-backbone path
+  (`src/dense_longitudinal/`, `src/certainty_source/`), the architecture
+  introspection tools (`src/introspection/`) and the complexity ladder
+  (`src/experiment/complexity_ladder.py`) are ongoing work, not part of what the
+  paper evaluates. They are marked as such below. Nothing the paper reports
+  depends on them.
 - **We keep superseded components rather than deleting them.** The P-only
   entropy controller (AEC) that the PID controller replaced is still here,
   because the PID ablation is only meaningful if you can run what it replaced.
@@ -78,19 +95,89 @@ a tree that is still moving. Two consequences you'll see in the code:
 - **Modules are independent by construction**, each an `nn.Module` with a
   structured dataclass output and no reach-through into its neighbours. That's
   partly discipline and partly necessity: it's what lets the ablation ladder
-  toggle exactly one thing at a time, and it's what makes the next item below
-  tractable.
+  toggle exactly one thing at a time, and it's what made the dense-backbone work
+  below a swap rather than a rewrite.
+
+### Ahead of the paper: work in progress included here
+
+These three are active development. They are included because two of them speak
+directly to questions about the paper that are easier to answer with runnable
+code than with prose, and because the third is where the project is going next.
+Treat them as a preview, not as results — none of them is evaluated in the
+paper.
+
+**1. The framework on a dense (non-N-gram) Transformer.**
+`LongitudinalAttentionLayer` never referenced the N-gram branch — it consumes a
+generic `certainty`, `features` and `embedding`. So the actuators and the PID
+controller are already architecture-agnostic, and only the input stage is
+N-gram-specific. `src/certainty_source/` makes that boundary explicit as a
+pluggable front end, and `src/dense_longitudinal/` reuses every unmodified layer
+behind it:
+
+| source | where the predictive signal comes from |
+|---|---|
+| `ngram` | the paper's hashed N-gram branch, behind the same interface |
+| `ngram_stats` | a fitted count-based backoff n-gram model over the training corpus — parameter-free, `c_i = 1 − H(p̂(·\|context))/log V` |
+| `local_conv` | a causal depthwise short convolution over the embeddings, i.e. a learned n-gram |
+| `draft_head` | one minus the normalized entropy of a weight-tied local draft head |
+| `embedding` | the token embedding alone — the control for "embeddings can't do this" |
+| `constant` | `c ≡ 0.5`, leaving the PID controller running purely as feedback |
+
+Every source is causal by construction, and `tests/test_certainty_source.py`
+checks that by perturbation — a control signal that saw the future would
+silently invalidate every number the model produced.
+
+**2. An executable architecture specification.**
+`examples/architecture_spec.py` derives the per-layer pipeline from a config and
+**checks it against a real forward pass**, so the documentation cannot drift
+from the implementation:
+
+```bash
+python examples/architecture_spec.py --ablation ver_b --verify
+python examples/architecture_spec.py --ablation ver_b --format markdown
+python examples/architecture_spec.py --dense --certainty-source ngram_stats
+```
+
+It emits layer-by-layer pseudocode with the reads and writes of each step, a
+list of what is inactive under that config, and a paper-name → code-symbol map
+(the paper's *LocalRecall* is `EmbeddingReinjection` in the code, which is worth
+knowing before reading the source). It also states plainly what the equations
+leave implicit: the N-gram embedding is computed once and never recomputed; the
+enriched certainty from layer *l* is what layer *l+1* consumes; and the recalled
+embedding becomes the base of the residual update, so it propagates forward
+rather than only feeding attention. That last point is selectable — see
+`recall_mode` below.
+
+**3. A complexity ladder.** `src/experiment/complexity_ladder.py` runs from a
+minimal core to the full system, one piece of machinery at a time:
+
+```bash
+python examples/architecture_spec.py --list-rungs
+```
+
+`minimal_gate` is a single actuator driven by a single signal with no curriculum
+and no auxiliary losses — "the certainty signal gates the residual write, that
+is all". Each rung above adds exactly one thing, so the marginal contribution of
+the sequence-axis actuators, the feedback controller, the staged curriculum and
+the regularizers is separable rather than entangled.
+
+**Also new: `recall_mode`.** LocalRecall's destination is now an explicit config
+field rather than something to infer from the code. `"residual"` (the default,
+and what the paper evaluates) makes the re-injected state the base of the
+residual update, so it reaches layer *l+1*; `"attention_only"` feeds it to the
+attention sub-layer alone. The default path is bit-identical to before.
+`src/introspection/provenance.py` measures how much of the input embedding
+survives at each depth under either setting.
 
 ### Where this is going
 
 A short roadmap, so the shape of the next release isn't a surprise:
 
-- **Beyond N-gram models.** The predictive-reactive loop doesn't structurally
-  depend on N-gram embeddings. The reactive half (attention entropy) is
-  available in any Transformer; only the predictive half is N-gram-specific.
-  We have ongoing experiments carrying the controller over to ordinary
-  Transformers, where that predictive signal has to be sourced differently.
-  Out of scope for this paper, but it is where we're heading.
+- **Beyond N-gram models.** Now partly in the repo (see above) rather than
+  only planned. The reactive half of the loop (attention entropy) is
+  available in any Transformer; only the predictive half was
+  N-gram-specific, and `src/certainty_source/` supplies it several other
+  ways. What remains is evaluation at scale, which the paper does not cover.
 - **SpanCtrl efficiency.** The current implementation materializes a dense
   `(B, H, T, T)` soft mask. That is correct and readable, and it is what the
   reported numbers were produced with, but it's wasteful for what is really a
@@ -113,7 +200,7 @@ scripts that produce every figure and table.
 
 ### If you want to check us
 
-- `pytest -q` — 353 tests, about a minute on CPU, no GPU or download needed.
+- `pytest -q` — 464 tests, about 70s on CPU, no GPU or download needed.
 - The ~0% overhead claim for the entropy signal lives in
   `tests/test_attention_return_lse.py`, `tests/test_attention_sdpa_parity.py`
   and `tests/test_entropy_comparison.py`.
@@ -258,9 +345,13 @@ src/
   toy_transformer/         attention (incl. both entropy paths), RoPE, FFN, block
   longitudinal_attention/  config, integrated layer, full model, outputs
   training/                combined objective + 5-stage curriculum
-  experiment/              ExperimentConfig + the ablation factories
-examples/train_demo.py     compact reference trainer — the sample training code
-tests/                     353 unit and property tests over the above
+  experiment/              ExperimentConfig, ablation factories, complexity ladder
+  certainty_source/        pluggable control signals          [ahead of the paper]
+  dense_longitudinal/      the framework on a dense backbone  [ahead of the paper]
+  introspection/           derived spec, tracer, provenance   [ahead of the paper]
+examples/train_demo.py       compact reference trainer — the sample training code
+examples/architecture_spec.py  execution-verified architecture specification
+tests/                       464 unit and property tests over the above
 data/shakespeare.txt       public-domain corpus, demo only
 ```
 

@@ -29,10 +29,13 @@ from src.experiment.ablations import (
     ver_b_config,
     ver_b_exact_config,
 )
+from src.experiment.complexity_ladder import LADDER, build_rung
 from src.experiment.config import ExperimentConfig
 
 __all__ = [
     "ExperimentConfig",
+    "LADDER",
+    "build_rung",
     "baseline_config",
     "depth_gate_only_config",
     "depth_gate_span_config",
