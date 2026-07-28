@@ -53,6 +53,10 @@ copy, so you can hold us to it:
   field described below. Its default reproduces the previous behaviour exactly:
   in `"residual"` mode the attention input and the residual base are the same
   tensor, so that path is bit-identical to the code without the branch.
+- `src/toy_transformer/attention.py` — one stale comment refreshed. It described
+  the legacy head-by-head entropy loop as a performance problem to be fixed, and
+  listed fixes that the two paths shipped in the same file (`return_lse`,
+  `return_exact_entropy`) already implement. No code changed.
 - `src/experiment/config.py` — one added docstring paragraph noting that the
   distributed / mixed-precision / resilience fields belong to the production
   trainer, which isn't shipped here.

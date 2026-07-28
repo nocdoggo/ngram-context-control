@@ -300,15 +300,13 @@ class CausalSelfAttention(nn.Module):
         # --- 7. Softmax → dropout → weighted sum ------------------------------
 
         # --- 7b. return_entropy path: head-by-head loop (memory-efficient) ----
-        # TODO(perf): The head-by-head entropy loop serializes H=32 heads,
-        # bottlenecking H100 throughput to ~2,500 tok/s (vs ~15K+ expected).
-        # Options to fix:
-        #   1. Compute scores head-by-head too (avoid full (B,H,T,T) allocation)
-        #      and use flash-attention for the non-entropy path
-        #   2. Use a chunked approach: process K heads at a time (e.g. 4)
-        #   3. Approximate entropy from a sampled subset of heads
-        # With batch=8 on 4×H100, this limits us to ~415 steps in 12 hours.
-        # See configs/2b_h100.yaml for current H100 profile.
+        # Legacy path, retained so the AEC ablation can still be run. It trades
+        # throughput for memory: serializing the H heads keeps peak memory low
+        # but leaves the GPU under-occupied. Both of the paths that supersede it
+        # avoid the loop entirely — ``return_lse`` (§7a) reads the log-sum-exp
+        # the fused kernel already produces, and ``return_exact_entropy`` (§7c)
+        # computes Shannon entropy in a single batched reduction. Prefer either
+        # for new work; this branch exists for parity with the earlier design.
         #
         # Compute entropy BEFORE softmax using the logsumexp identity:
         #   H(softmax(s)) = logsumexp(s) - sum(softmax(s) * s)
