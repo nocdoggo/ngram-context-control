@@ -162,12 +162,11 @@ def test_draft_head_certainty_is_one_minus_normalized_entropy():
 
 
 def test_draft_head_certainty_is_not_saturated_at_init():
-    """Guards the logit-scale fix.
+    """The draft distribution must start near-uniform, so `c` starts informative.
 
-    Tied to an N(0, 1) embedding table, unscaled dot-product logits grow with
-    sqrt(d_model), the draft distribution collapses to near-one-hot, and the
-    certainty signal is a constant 1.0 before a single gradient step — a dead
-    controller. Assert the signal is both off the ceiling and non-degenerate.
+    Because the head is weight-tied to the embedding table, the logit scale is
+    set by ``logit_scale`` rather than by the table's initialization. Assert the
+    resulting signal is both off the ceiling and non-degenerate across tokens.
     """
     torch.manual_seed(0)
     src = DraftHeadCertaintySource(vocab_size=VOCAB, d_model=64, d_u=8)

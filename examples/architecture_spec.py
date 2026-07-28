@@ -5,12 +5,12 @@ all derived from the config rather than written by hand. With ``--verify`` it
 also instantiates the model, traces a real forward pass, and confirms the
 printed order is the order the modules actually run in.
 
-    python scripts/architecture_spec.py --ablation ver_b
-    python scripts/architecture_spec.py --ablation ver_b --format markdown
-    python scripts/architecture_spec.py --ablation ver_b --verify
-    python scripts/architecture_spec.py --rung minimal_gate
-    python scripts/architecture_spec.py --ablation ver_b --recall-mode attention_only
-    python scripts/architecture_spec.py --dense --certainty-source ngram_stats
+    python examples/architecture_spec.py --ablation ver_b
+    python examples/architecture_spec.py --ablation ver_b --format markdown
+    python examples/architecture_spec.py --ablation ver_b --verify
+    python examples/architecture_spec.py --rung minimal_gate
+    python examples/architecture_spec.py --ablation ver_b --recall-mode attention_only
+    python examples/architecture_spec.py --dense --certainty-source ngram_stats
 """
 
 from __future__ import annotations
