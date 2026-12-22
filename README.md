@@ -1,166 +1,251 @@
-# Longitudinal Attention — core reference implementation
+# Context-Demand-Aware Control for N-gram Transformers
 
-Reference code for the paper *Longitudinal Attention: N-gram Embeddings as Runtime
-Control Signals for Attention*.
+**Accepted at ICLR 2027** — core reference implementation.
 
-The idea in one paragraph: models that scale the embedding layer with N-gram
-lookups do most of their local work *before* attention ever runs, and then throw
-that away — the enriched embedding is injected once and gets diluted with depth.
-We extract a per-token **certainty** scalar from the N-gram branch and use that
-one signal to drive four actuators along two orthogonal axes — gated residual
-writes and embedding re-injection on the depth axis, adaptive receptive fields
-and alignment biases on the sequence axis. A **PID attention controller** then
-closes the loop: it enriches the certainty with the model's own attention
-entropy at each layer (proportional / integral / derivative), turning an
-open-loop feedforward signal into a predictive-reactive one, at ~0% overhead
-because the entropy statistic is already computed inside the softmax.
+**Wuyang Zhang**¹, **Que Anh Pham**², **Sonal Dattraj Doiphode**¹, **Shichao Pei**¹\*  
+¹ Department of Computer Science, University of Massachusetts Boston  
+² Developmental and Brain Sciences Program, University of Massachusetts Boston  
+\* Corresponding author (`shichao.pei@umb.edu`)
+
+> **Naming note:** The Python package (`longitudinal-attention`) and source tree
+> (`src/longitudinal_attention/`) retain the project's earlier working name,
+> *Longitudinal Attention*, so this repository stays verbatim with the code our
+> experiments run on. The [Method → code](#method--code) table maps every ICLR
+> 2027 paper name to its code symbol.
 
 ---
 
-## A note on this release
+## Overview
 
-This is a deliberately **partial** release, and we'd rather say so plainly than
-have you find out by grepping.
+N-gram embeddings encode local context before attention runs, yet using them only
+as input features leaves their potential to guide later computation unexplored —
+the enriched embedding is added once at the bottom of the stack and progressively
+diluted with depth.
 
-### What's here
+We repurpose the N-gram branch as a token-level runtime control signal. A learned
+per-token **certainty** scalar `c_i` coordinates four actuators along two axes:
 
-The part we think the paper actually stands or falls on: the certainty
-controller, the four actuators, the PID controller with both of its entropy
-paths, the integrated layer and the full model, the training objective and the
-staged curriculum, the ablation ladder behind the paper's tables, a compact
-trainer you can run on a laptop, and the unit and property tests for all of it.
-If you want to check that an equation in the paper matches the tensor operation
-we actually run, everything you need for that is in this repo.
+- **Depth axis:** `ResidualGate` scales the attention write into the residual
+  stream using certainty and the attention-to-hidden norm ratio; `LocalRecall`
+  re-injects the initial enriched embedding `e_0` into the residual base.
+- **Sequence axis:** `SpanCtrl` assigns a per-query attention span; `LocalBias`
+  modulates a per-head linear distance penalty on the attention logits.
 
-### What's not here
+A shared **predictive-reactive refinement controller** (five learned scalars
+shared across layers, implementing proportional / integral / derivative feedback)
+updates the certainty consumed by layer `l+1` from layer `l`'s attention
+statistics. By default it reads the position-normalized log-sum-exp statistic
+returned directly by the attention kernel (+0.5% training / +0.4% inference
+overhead at 1.3B), with exact normalized Shannon entropy available as an
+alternative.
 
-The production machinery around it: the FSDP / multi-node trainer, the
-pre-tokenization and memmap data pipeline, checkpoint and preemption handling,
-the diagnostics-and-plotting stack, the benchmark harness, the large-model run
-configs, and the trained weights. None of it is secret — it's a few thousand
-lines of infrastructure that would bury the ~3.9k lines carrying the
-contribution. We kept this repo small on purpose so it can be read in one
-sitting.
+---
 
-### Fidelity: how much of this is the real thing
+## Key Results (ICLR 2027)
 
-Every module implementing what the paper evaluates is a **verbatim copy** of our
-working tree. We did not write a tidied-up "paper version" — this is the code
-the experiments run on. The complete list of everything that is *not* a verbatim
-copy, so you can hold us to it:
+All main language-modeling models are trained on FineWeb-Edu with an Over-Encoding
+N-gram backbone and evaluated on held-out FineWeb-Edu perplexity, public
+WikiText-103 bits per byte (BPB), and LM Evaluation Harness v0.4.2.
 
-- `src/longitudinal_attention/layer.py`, `config.py` — added the `recall_mode`
-  field described below. Its default reproduces the previous behaviour exactly:
-  in `"residual"` mode the attention input and the residual base are the same
-  tensor, so that path is bit-identical to the code without the branch.
-- `src/toy_transformer/attention.py` — one stale comment refreshed. It described
-  the legacy head-by-head entropy loop as a performance problem to be fixed, and
-  listed fixes that the two paths shipped in the same file (`return_lse`,
-  `return_exact_entropy`) already implement. No code changed.
-- `src/experiment/config.py` — one added docstring paragraph noting that the
-  distributed / mixed-precision / resilience fields belong to the production
-  trainer, which isn't shipped here.
-- `src/experiment/ablations.py` — removed one unused large-scale architecture
-  preset. No ablation rung was added, removed, or altered.
-- `src/experiment/__init__.py` — new; re-exports the ablation factories and the
-  complexity ladder. The original also imports the trainer and dataset modules
-  that aren't in this release.
-- `examples/train_demo.py`, `examples/architecture_spec.py` — new, written for
-  this release.
-- `src/certainty_source/`, `src/dense_longitudinal/`, `src/introspection/`,
-  `src/experiment/complexity_ladder.py` — new work, *ahead of the paper*; see
-  below. Nothing the paper reports depends on them.
-- `LICENSE` — the copyright line reads "The Longitudinal Attention Authors"
-  while the paper is under double-blind review.
+### Matched 1.3B comparisons (32L, 50B tokens)
 
-No actuator, controller, loss or curriculum that the paper evaluates has been
-modified.
+| Method | Held-out PPL ↓ | WikiText-103 BPB ↓ | ARC-C | HSwag | PIQA | WGr. | LMBD | Train ovhd |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| N-gram baseline (3 seeds) | 13.79 ± 0.04 | 0.860 ± 0.003 | 32.9 | 58.4 | 73.8 | 57.9 | 62.8 | 1.000× |
+| + DenseFormer | 13.34 | — | 34.4 | 59.9 | 74.9 | 58.7 | 64.5 | 1.01× |
+| + Hyper-Connections | 13.31 | — | 34.5 | 60.2 | 75.1 | 59.0 | 64.8 | 1.04× |
+| + MUDDFormer | 13.23 | — | 34.7 | 60.3 | 75.1 | 59.2 | 64.9 | 1.00× |
+| + Gated Attention | 13.21 | — | 34.8 | 60.5 | 75.2 | 59.2 | 65.0 | 1.02× |
+| + Block AttnRes (3 seeds) | 13.19 ± 0.05 | 0.846 ± 0.004 | 35.0 | 60.7 | 75.3 | 59.4 | 65.3 | 1.04× |
+| **Ours (full method, 3 seeds)** | **12.75 ± 0.06** | **0.832 ± 0.004** | **36.3** | **62.3** | **76.2** | **60.3** | **66.8** | **1.031×** |
 
-### Release commitment
+- **Perplexity & public corpus:** **−7.5% PPL** over the N-gram backbone at
+  **3.1% training overhead** (2.4% inference overhead without skipping), and
+  **−0.028 BPB** on public WikiText-103 (95% document-bootstrap CI
+  `[−0.045, −0.012]`; word PPL `24.23 → 21.84`). All five non-chance downstream
+  tasks above have positive 95% item-bootstrap intervals (MMLU is near chance at
+  1.3B and not interpreted as a gain).
+- **Scaling (350M → 3.93B):** Relative PPL reduction rises from **−7.40%** at
+  350M (`19.47 → 18.03`, 3 seeds) and **−7.54%** at 1.3B (`13.79 → 12.75`, 3
+  seeds) to **−8.25%** at 2.8B (`12.72 → 11.67` vs. Block AttnRes `12.20`,
+  single-seed descriptive) and **−8.31%** at 3.93B (`12.04 → 11.04` vs. HC
+  `11.68`, single-seed descriptive; 2.5% training overhead on 8×H100).
+- **Signal attribution (350M, 3 seeds):** Replacing certainty with learned
+  constants in all four actuators retains **68%** of the 1.44 PPL gain over the
+  backbone; reading per-token certainty adds **24%**; predictive-reactive
+  refinement supplies the remaining **8%**.
+- **Context-removal probe (1.3B):** Truncating context to 128 tokens (with
+  `SpanCtrl` disabled) raises NLL by **+0.39 nats** in the lowest-certainty
+  quintile (Q1) vs. **+0.05 nats** in Q5; `+0.16` nats persist under joint
+  controls for frequency, local surprisal, full-context difficulty, position,
+  and document, and the same ordering holds on a backbone trained without the
+  controller.
+- **Optional inference-time skipping (1.3B, `τ = 0.80`):** **10.7% measured
+  speedup** for `+0.16` PPL (vs. `+0.41` for matched random skipping at 2.1
+  skipped layers/token), retaining **90%** of the five-task downstream accuracy
+  gain over the backbone (`16.8%` speedup for `+0.13` PPL at 2.8B).
 
-Our team maintains this framework under **rolling development**: the paper
-documents one milestone on a line of work that continues on its own cadence, and
-this repository is cut from that line rather than assembled for the submission.
+---
 
-We are committed to releasing the work in full and in the open. On acceptance —
-and in any case **by the end of this conference cycle, regardless of outcome** —
-we will publish:
+## Release Status
 
-- the complete training and evaluation stack, including the distributed trainer,
-  the data pipeline, and the diagnostics suite;
-- every configuration, run log, and analysis script needed to regenerate each
+This repository currently ships the **core reference implementation** (~3.9k
+lines), kept compact so every equation in the paper can be inspected, tested,
+and exercised on a laptop in one sitting.
+
+### What's here now
+
+Everything the paper's method section stands on: the certainty controller, all
+four actuators (`ResidualGate`, `LocalRecall`, `SpanCtrl`, `LocalBias`), the
+predictive-reactive PID controller with both its LSE-statistic and
+exact-entropy paths, the integrated layer and full model, the pluggable
+`CertaintySource` and ordinary-Transformer extension (Appendix A.2), the
+executable architecture spec and `LocalRecall` routing provenance probe
+(Appendix A.8), the training objective and 5-stage curriculum, the ablation and
+complexity ladders, a compact laptop trainer, and **464 unit and property
+tests**.
+
+### Post-acceptance full release (in progress)
+
+Following acceptance at ICLR 2027, we are preparing the complete open-source
+artifact release alongside this repository:
+
+- the production training stack (FSDP, activation checkpointing, BF16,
+  checkpoint/resume, and preemption handling);
+- the data pipeline (BPE tokenization, memmap shards, streaming loader);
+- the diagnostics, plotting, and analysis scripts needed to regenerate every
   figure and table in the paper;
+- the benchmark harness, run logs, and large-model YAML configurations;
 - trained **checkpoints and weights** at each evaluated scale.
 
-That release will be deposited under a DOI-bearing archive (Zenodo / Software
-Heritage) in addition to a git remote, so the artifact stays retrievable
-independently of any hosting account. In the vocabulary of the ACM artifact
-review criteria, the present repository is intended to be *documented*,
-*consistent* with the paper's method section, and *exercisable* on a laptop; the
-full release is what makes it *complete*.
+The full release will also be archived under a DOI-bearing repository (Zenodo /
+Software Heritage) alongside this git remote so the artifact remains permanently
+retrievable.
 
-We would rather be judged on what is checkable. Where this README states
-something about the architecture, there is a command in it that verifies the
-statement against a real forward pass, and a test that fails if the two diverge.
+### Fidelity manifest
 
-### Rolling development
+Every module implementing what the paper evaluates is a **verbatim copy** of our
+training tree. The complete list of differences from that tree:
 
-Because development is continuous, **some of what is in this repo is ahead of
-the paper**. We have chosen to include that work, clearly marked, rather than
-ship a repository that misrepresents where the project currently stands. Three
-consequences you'll see in the code:
+- `src/longitudinal_attention/layer.py`, `config.py` — added the explicit
+  `recall_mode` field (`"residual"` default vs. `"attention_only"`, used for the
+  weights-fixed routing diagnostic in Appendix A.8). The default `"residual"`
+  path is bit-identical to the code without the branch.
+- `src/toy_transformer/attention.py` — refreshed one stale comment on the legacy
+  head-by-head entropy loop (retained for the AEC ablation); no executable line
+  changed.
+- `src/experiment/config.py` — added one docstring paragraph noting that the
+  distributed / mixed-precision / resilience fields belong to the production
+  trainer.
+- `src/experiment/ablations.py` — removed one unused large-scale architecture
+  preset. No ablation rung was added, removed, or altered.
+- `src/experiment/__init__.py` — new; re-exports the ablation factories and
+  complexity ladder without importing the unshipped production trainer.
+- `examples/train_demo.py`, `examples/architecture_spec.py` — standalone scripts
+  written for this repository.
+- `src/introspection/spec.py`, `trace.py`, `src/experiment/complexity_ladder.py`,
+  and the exploratory certainty sources (`draft_head`, `embedding`, `constant`)
+  in `src/certainty_source/` — rolling-development inspection and ablation
+  tooling included alongside the paper modules (nothing the paper reports
+  depends on them; `local_conv`, `ngram_stats`, and `provenance.py` correspond
+  to Appendices A.2 and A.8).
 
-- **Parts of the repo are newer than the paper.** The dense-backbone path
-  (`src/dense_longitudinal/`, `src/certainty_source/`), the architecture
-  introspection tools (`src/introspection/`) and the complexity ladder
-  (`src/experiment/complexity_ladder.py`) are ongoing work, not part of what the
-  paper evaluates. They are marked as such below. Nothing the paper reports
-  depends on them.
-- **We keep superseded components rather than deleting them.** The P-only
-  entropy controller (AEC) that the PID controller replaced is still here,
-  because the PID ablation is only meaningful if you can run what it replaced.
-  So is CCDC, which is a *negative* result reported in the appendix — it
-  consistently hurt perplexity and we don't recommend it, but the code that
-  produced that finding should be inspectable too.
-- **Modules are independent by construction**, each an `nn.Module` with a
-  structured dataclass output and no reach-through into its neighbours. That's
-  partly discipline and partly necessity: it's what lets the ablation ladder
-  toggle exactly one thing at a time, and it's what made the dense-backbone work
-  below a swap rather than a rewrite.
+We also keep superseded and negative-result components rather than deleting
+them: the earlier P-only `AttentionEntropyController` (AEC) remains for the
+refinement ablations, and `CertaintyConditionedDenseConnections` (CCDC, Appendix
+A.9) remains inspectable even though it consistently hurt perplexity and is not
+part of the full method.
 
-### Ahead of the paper: work in progress included here
+### Verification — and what is *not* evidence
 
-These three are current work from the same line of development. Two of them
-answer questions about the architecture more directly than prose can, and the
-third is where the project goes next. Treat them as engineering that is
-available to inspect and run, not as results — none of them is evaluated in
-the paper, and nothing the paper reports depends on them.
+- **Check the implementation:**
+  - `pytest -q` runs all 464 tests in ~70s on CPU, with no GPU or download.
+  - `tests/test_attention_return_lse.py`, `tests/test_attention_sdpa_parity.py`,
+    and `tests/test_entropy_comparison.py` pin down the LSE-statistic and
+    exact-entropy paths.
+  - Every ablation factory in `src/experiment/ablations.py` toggles boolean
+    flags and nothing else.
+  - `python examples/architecture_spec.py --ablation ver_b --verify` checks the
+    derived per-layer pipeline against a real forward pass.
+- **What the demo does not prove:** All numbers in the paper come from the
+  350M–3.93B FineWeb-Edu training pipeline, not from `examples/train_demo.py`.
+  The demo trains a ~3M-parameter character-level model in ~20s on CPU to make
+  the control signals inspectable without a GPU cluster; it will not reproduce
+  paper-scale perplexity or ablation gaps.
 
-**1. The framework on a dense (non-N-gram) Transformer.**
-`LongitudinalAttentionLayer` never referenced the N-gram branch — it consumes a
-generic `certainty`, `features` and `embedding`. So the actuators and the PID
-controller are already architecture-agnostic, and only the input stage is
-N-gram-specific. `src/certainty_source/` makes that boundary explicit as a
-pluggable front end, and `src/dense_longitudinal/` reuses every unmodified layer
-behind it:
+---
 
-| source | where the predictive signal comes from |
-|---|---|
-| `ngram` | the paper's hashed N-gram branch, behind the same interface |
-| `ngram_stats` | a fitted count-based backoff n-gram model over the training corpus — parameter-free, `c_i = 1 − H(p̂(·\|context))/log V` |
-| `local_conv` | a causal depthwise short convolution over the embeddings, i.e. a learned n-gram |
-| `draft_head` | one minus the normalized entropy of a weight-tied local draft head |
-| `embedding` | the token embedding alone — the control for "embeddings can't do this" |
-| `constant` | `c ≡ 0.5`, leaving the PID controller running purely as feedback |
+## Method → Code
 
-Every source is causal by construction, and `tests/test_certainty_source.py`
-checks that by perturbation — a control signal that saw the future would
-silently invalidate every number the model produced.
+Because the camera-ready paper uses streamlined component names while the code
+stays verbatim with our training tree, the table below maps each paper term to
+its exact module:
 
-**2. An executable architecture specification.**
-`examples/architecture_spec.py` derives the per-layer pipeline from a config and
-**checks it against a real forward pass**, so the documentation cannot drift
-from the implementation:
+| Paper (ICLR 2027) | Code symbol | File |
+|---|---|---|
+| N-gram embedding (Over-Encoding backbone) | `NgramEmbeddingLayer`, `OverEncoding`, `PolynomialRollingHash` | [src/ngram_embedding/](src/ngram_embedding/) |
+| Certainty head / local certainty `c_i` (Sec. 3.1) | `CertaintyController` | [src/certainty_controller/controller.py](src/certainty_controller/controller.py) |
+| **ResidualGate** — depth-axis gated attention write (Sec. 3.2) | `DepthGate` | [src/depth_gate/depth_gate.py](src/depth_gate/depth_gate.py) |
+| **LocalRecall** — depth-axis `e_0` re-injection (Sec. 3.2, App. A.8) | `EmbeddingReinjection` (`CCEI`) | [src/embedding_reinjection/reinjection.py](src/embedding_reinjection/reinjection.py) |
+| **SpanCtrl** — sequence-axis adaptive span (Sec. 3.3, App. A.5) | `SpanCtrl` | [src/span_ctrl/span_ctrl.py](src/span_ctrl/span_ctrl.py) |
+| **LocalBias** — sequence-axis distance penalty (Sec. 3.3, App. A.6) | `AlignBias` | [src/align_bias/align_bias.py](src/align_bias/align_bias.py) |
+| **Predictive-reactive certainty refinement** (shared 5-scalar P/I/D feedback, Sec. 3.4, App. A.10) | `PIDAttentionController` | [src/attention_entropy/pid_controller.py](src/attention_entropy/pid_controller.py) |
+| Earlier P-only entropy controller (`AEC`, kept for ablations) | `AttentionEntropyController` | [src/attention_entropy/controller.py](src/attention_entropy/controller.py) |
+| Normalized LSE statistic / exact Shannon entropy (Sec. 3.4, App. A.12.1, A.18) | `CausalSelfAttention.forward(return_lse=…, return_exact_entropy=…)` | [src/toy_transformer/attention.py](src/toy_transformer/attention.py) |
+| Additive logit decomposition (content score + span mask + bias) | `CausalSelfAttention` | [src/toy_transformer/attention.py](src/toy_transformer/attention.py) |
+| Integrated per-layer pipeline (App. A.1) | `LongitudinalAttentionLayer` | [src/longitudinal_attention/layer.py](src/longitudinal_attention/layer.py) |
+| Full N-gram controlled Transformer | `LongitudinalTransformer` | [src/longitudinal_attention/model.py](src/longitudinal_attention/model.py) |
+| Ordinary-Transformer extension & pluggable certainty sources (App. A.2) | `CertaintySource`, `DenseLongitudinalTransformer` | [src/certainty_source/](src/certainty_source/), [src/dense_longitudinal/](src/dense_longitudinal/) |
+| Training objective (`L_LM + λ_budget L_budget + λ_gate L_gate`, Sec. 3.5, App. A.3) | `CombinedLoss`, `BudgetLoss`, `GateLoss` | [src/training/losses.py](src/training/losses.py) |
+| 5-stage training curriculum (Sec. 3.5, App. A.4) | `CurriculumScheduler` | [src/training/curriculum.py](src/training/curriculum.py) |
+| Optional inference-time layer skipping (Sec. 4.4, App. A.16, C.7) | `LayerSkipController`, `calibrate_skip_threshold` | [src/layer_skip/](src/layer_skip/) |
+| Certainty-Conditioned Dense Connections — **negative result** (App. A.9) | `CertaintyConditionedDenseConnections` (`CCDC`) | [src/dense_connections/ccdc.py](src/dense_connections/ccdc.py) |
+| Ablation ladder & complexity ladder | ablation factories, `build_rung` | [src/experiment/ablations.py](src/experiment/ablations.py), [src/experiment/complexity_ladder.py](src/experiment/complexity_ladder.py) |
+| Executable architecture spec & `LocalRecall` provenance probe (App. A.8) | `render_pseudocode`, `verify_spec`, `compare_recall_modes` | [src/introspection/](src/introspection/) |
+
+Every module states its equations in its docstring and exposes a structured
+dataclass output without reaching into neighbouring modules — which lets the
+ablation ladder toggle one mechanism at a time and makes the dense-backbone
+extension a clean front-end swap.
+
+### Feedback statistics: LSE proxy vs. exact entropy
+
+- **`entropy_mode="lse_proxy"` (default):** Reads the head-averaged,
+  position-normalized log-sum-exp statistic `P_l(i) = mean_k LSE(z) / log(i+1)`
+  returned as a side product of `_scaled_dot_product_efficient_attention` on
+  CUDA, avoiding a second pass over attention scores (+0.5% training / +0.4%
+  inference overhead at 1.3B). As shown in Appendix A.12.1, this is an
+  attention log-partition statistic rather than exact Shannon entropy.
+- **`entropy_mode="exact"`:** Computes exact normalized Shannon entropy via
+  `H = LSE(z) − E_w[z]` in a single batched reduction (+2.4% training / +1.9%
+  inference overhead; `12.71` vs. `12.74` PPL in the single-seed 1.3B comparison
+  in Appendix A.18).
+
+---
+
+## Ordinary-Transformer Extension & Introspection Tools
+
+**1. Pluggable certainty sources for ordinary Transformers (`src/certainty_source/`, `src/dense_longitudinal/`).**  
+`LongitudinalAttentionLayer` consumes generic `(certainty, features, embedding)`
+tensors and never references the N-gram table directly. `CertaintySource` makes
+that boundary explicit so the unmodified layer stack runs on an ordinary causal
+Transformer:
+
+| Source | Where the predictive signal comes from | Status in paper |
+|---|---|---|
+| `ngram` | Hashed N-gram branch behind the unified interface | Main method (Sec. 3–4) |
+| `ngram_stats` | Fitted count-based backoff N-gram model: `c_i = 1 − H(p̂_i)/log V` | Table 8 & App. A.2 (`−4.8%` PPL on ordinary 350M pilot) |
+| `local_conv` | Causal depthwise short convolution over token embeddings | App. A.2 (`−3.8%` PPL on ordinary 350M pilot) |
+| `draft_head` | One minus normalized entropy of a weight-tied local draft head | Exploratory |
+| `embedding` | Token embedding alone (control for single-token signal) | Exploratory |
+| `constant` | `c ≡ 0.5`, isolating pure feedback control | Exploratory |
+
+Every source is causal by construction and tested by future-token perturbation
+in `tests/test_certainty_source.py`.
+
+**2. Executable architecture specification & `LocalRecall` provenance (`examples/architecture_spec.py`, `src/introspection/`).**  
+Derives the per-layer execution order directly from a config and verifies it
+against a real forward pass so documentation cannot drift from implementation:
 
 ```bash
 python examples/architecture_spec.py --ablation ver_b --verify
@@ -168,153 +253,55 @@ python examples/architecture_spec.py --ablation ver_b --format markdown
 python examples/architecture_spec.py --dense --certainty-source ngram_stats
 ```
 
-It emits layer-by-layer pseudocode with the reads and writes of each step, a
-list of what is inactive under that config, and a paper-name → code-symbol map
-(the paper's *LocalRecall* is `EmbeddingReinjection` in the code, which is worth
-knowing before reading the source). It also states plainly what the equations
-leave implicit: the N-gram embedding is computed once and never recomputed; the
-enriched certainty from layer *l* is what layer *l+1* consumes; and the recalled
-embedding becomes the base of the residual update, so it propagates forward
-rather than only feeding attention. That last point is selectable — see
-`recall_mode` below.
+It also makes explicit what equations can leave ambiguous: the N-gram embedding
+and `c_i` are computed once before the stack; layer `l`'s refined certainty
+feeds layer `l+1`; and under the default `recall_mode="residual"`, the recalled
+state `h'_l` becomes the residual base (propagating forward), whereas
+`recall_mode="attention_only"` feeds only the attention sub-layer.
+`src/introspection/provenance.py` implements the weights-fixed routing probe
+behind Appendix A.8 (Table 16).
 
-**3. A complexity ladder.** `src/experiment/complexity_ladder.py` runs from a
-minimal core to the full system, one piece of machinery at a time:
+**3. Complexity ladder (`src/experiment/complexity_ladder.py`).**  
+Builds from `plain_baseline` and `minimal_gate` (one actuator, no curriculum, no
+regularizers) up to `full_system`, adding one piece of machinery per rung:
 
 ```bash
 python examples/architecture_spec.py --list-rungs
 ```
 
-`minimal_gate` is a single actuator driven by a single signal with no curriculum
-and no auxiliary losses — "the certainty signal gates the residual write, that
-is all". Each rung above adds exactly one thing, so the marginal contribution of
-the sequence-axis actuators, the feedback controller, the staged curriculum and
-the regularizers is separable rather than entangled.
-
-**Also new: `recall_mode`.** LocalRecall's destination is now an explicit config
-field rather than something to infer from the code. `"residual"` (the default,
-and what the paper evaluates) makes the re-injected state the base of the
-residual update, so it reaches layer *l+1*; `"attention_only"` feeds it to the
-attention sub-layer alone. The default path is bit-identical to before.
-`src/introspection/provenance.py` measures how much of the input embedding
-survives at each depth under either setting.
-
-### Where this is going
-
-A short roadmap, so the shape of the next release isn't a surprise:
-
-- **Beyond N-gram models.** Now partly in the repo (see above) rather than
-  only planned. The reactive half of the loop (attention entropy) is
-  available in any Transformer; only the predictive half was
-  N-gram-specific, and `src/certainty_source/` supplies it several other
-  ways. What remains is evaluation at scale, which the paper does not cover.
-- **SpanCtrl efficiency.** The current implementation materializes a dense
-  `(B, H, T, T)` soft mask. That is correct and readable, and it is what the
-  reported numbers were produced with, but it's wasteful for what is really a
-  banded pattern. A blocked formulation is in progress.
-- **Per-head and per-layer certainty.** Today one scalar per token is shared
-  across all heads; per-head variants are a natural next ablation.
-- **Sparse activations.** A certainty-modulated α-entmax could unify SpanCtrl
-  and AlignBias into a single mechanism with true sparsity rather than a soft
-  mask.
-- **Layer skipping at scale.** It is inference-only, and its threshold is meant
-  to be calibrated on held-out data from a trained model
-  (`src/layer_skip/calibration.py`). We want the quality–efficiency Pareto
-  measured on a paper-scale model, not asserted.
-- **Scale.** The depth-attenuation effect the paper is about needs depth to
-  show itself; validation further up the ladder is the priority.
-
-On acceptance we'll release all of it as one package: full training and
-evaluation code, configs, logs, checkpoints and weights, and the analysis
-scripts that produce every figure and table.
-
-### If you want to check us
-
-- `pytest -q` — 464 tests, about 70s on CPU, no GPU or download needed.
-- The ~0% overhead claim for the entropy signal lives in
-  `tests/test_attention_return_lse.py`, `tests/test_attention_sdpa_parity.py`
-  and `tests/test_entropy_comparison.py`.
-- Ablation independence: every factory in `src/experiment/ablations.py` sets
-  boolean flags and nothing else, so any two rungs differ only by the flags.
-- `python examples/train_demo.py --ablation ver_b --steps 400` and watch the
-  control signals move (see below for what to look at).
-
-### And one thing that is not evidence
-
-The numbers the paper reports come from the full pipeline, not from this repo.
-The demo trains a ~3M-parameter character-level model in about twenty seconds;
-it exists to show the mechanism moving, and it will not reproduce any reported
-result. We'd rather ship something you can actually run than a script that
-needs a GPU cluster to print its first line.
-
 ---
 
-## Method → code
-
-| Paper | Module | File |
-|---|---|---|
-| N-gram embedding + Over-Encoding (prior work we build on) | `NgramEmbeddingLayer`, `OverEncoding`, `PolynomialRollingHash` | [src/ngram_embedding/](src/ngram_embedding/) |
-| Shared controller: local certainty `c_i` from the N-gram branch | `CertaintyController` | [src/certainty_controller/controller.py](src/certainty_controller/controller.py) |
-| Depth axis — gated residual write (anti-drowning) | `DepthGate` | [src/depth_gate/depth_gate.py](src/depth_gate/depth_gate.py) |
-| Depth axis — certainty-conditioned embedding re-injection (CCEI) | `EmbeddingReinjection` | [src/embedding_reinjection/reinjection.py](src/embedding_reinjection/reinjection.py) |
-| Sequence axis — content-dependent receptive field | `SpanCtrl` | [src/span_ctrl/span_ctrl.py](src/span_ctrl/span_ctrl.py) |
-| Sequence axis — certainty-modulated alignment bias | `AlignBias` | [src/align_bias/align_bias.py](src/align_bias/align_bias.py) |
-| **PID attention controller** (P/I/D enrichment of `c_i`) | `PIDAttentionController` | [src/attention_entropy/pid_controller.py](src/attention_entropy/pid_controller.py) |
-| Earlier P-only controller (AEC), kept for the ablation | `AttentionEntropyController` | [src/attention_entropy/controller.py](src/attention_entropy/controller.py) |
-| Zero-cost LSE entropy proxy / exact Shannon entropy | `CausalSelfAttention.forward(return_lse=…, return_exact_entropy=…)` | [src/toy_transformer/attention.py](src/toy_transformer/attention.py) |
-| Additive logit decomposition (content score + mask + bias) | `CausalSelfAttention` | [src/toy_transformer/attention.py](src/toy_transformer/attention.py) |
-| Integrated per-layer pipeline | `LongitudinalAttentionLayer` | [src/longitudinal_attention/layer.py](src/longitudinal_attention/layer.py) |
-| Full model, cross-layer certainty + PID state threading | `LongitudinalTransformer` | [src/longitudinal_attention/model.py](src/longitudinal_attention/model.py) |
-| Training objective (LM + budget + gate) | `CombinedLoss`, `BudgetLoss`, `GateLoss` | [src/training/losses.py](src/training/losses.py) |
-| 5-stage curriculum | `CurriculumScheduler` | [src/training/curriculum.py](src/training/curriculum.py) |
-| Inference-time adaptive depth (layer skip) | `LayerSkipController`, `calibrate_skip_threshold` | [src/layer_skip/](src/layer_skip/) |
-| Certainty-conditioned dense connections — **negative result** | `CertaintyConditionedDenseConnections` | [src/dense_connections/ccdc.py](src/dense_connections/ccdc.py) |
-| Ablation ladder behind the paper's tables | ablation factories | [src/experiment/ablations.py](src/experiment/ablations.py) |
-
-Every module states the equations it implements in its docstring. They are
-independent `nn.Module`s with structured dataclass outputs, and none of them
-reaches into another — which is what makes the ablation ladder honest, since
-each rung toggles exactly one flag.
-
-The two entropy paths are worth a look if you're checking the overhead claim.
-`entropy_mode="lse_proxy"` (the default) reads the log-sum-exp the attention
-kernel already produces — on CUDA it goes through
-`_scaled_dot_product_efficient_attention`, which returns the LSE as a free side
-product, so there is no second pass over the scores. `entropy_mode="exact"`
-computes true Shannon entropy via `H = log_Z − E_w[z]` in a single batched
-reduction. Both replace an earlier head-by-head loop that was the throughput
-bottleneck. `tests/test_attention_return_lse.py`,
-`tests/test_attention_sdpa_parity.py` and `tests/test_entropy_comparison.py`
-pin the equivalences down.
-
-## Quick start
+## Quick Start
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"        # torch, plus pytest + hypothesis for the tests
+pip install -e ".[dev]"        # torch, plus pytest + hypothesis for tests
 ```
 
-Run the tests (CPU, ~1 minute):
+Run the full test suite (CPU, ~70s):
 
 ```bash
 pytest -q
 ```
 
-Train any rung of the ablation ladder on character-level Shakespeare:
+Train any rung of the ablation ladder on offline character-level Shakespeare:
 
 ```bash
 python examples/train_demo.py --list-ablations
-python examples/train_demo.py --ablation ver_b --steps 400          # ~20s on CPU
-python examples/train_demo.py --ablation full_framework --steps 400
-python examples/train_demo.py --ablation baseline --steps 400
+python examples/train_demo.py --ablation ver_b --steps 400          # ~20s on CPU (paper's full method)
+python examples/train_demo.py --ablation ver_b_exact --steps 400    # exact-entropy variant (App. A.18)
+python examples/train_demo.py --ablation full_framework --steps 400 # 3-actuator core (no recall/refinement)
+python examples/train_demo.py --ablation baseline --steps 400       # plain N-gram backbone
 ```
 
-`ver_b` is the configuration the paper recommends: core framework + full PID
-controller (LSE proxy) + CCEI.
+In the ablation factory names, `ver_b` is the complete method evaluated in the
+ICLR 2027 paper (`ResidualGate` + `LocalRecall` + `SpanCtrl` + `LocalBias` +
+shared predictive-reactive refinement using the LSE statistic), and `ver_b_exact`
+switches refinement to exact Shannon entropy.
 
 ### What the demo prints, and what to look at
 
-```
+```text
 [step    90] curriculum stage 2 — gate=True span=True bias=False (tau=5.00, lambda_budget=0.0010)
   step   100 | loss 3.3601 | lm 3.3535 | c_mean=0.560 c_std=0.307 c'_mean=0.656
               gate_l0=0.944 gate_lN=0.968 span=65.427 P=1.274 I=2.675 D=-0.025
@@ -323,95 +310,138 @@ controller (LSE proxy) + CCEI.
               gate_l0=0.925 gate_lN=0.967 span=44.905 P=1.559 I=1.430 D=0.369
 ```
 
-- `c_mean` / `c_std` — the raw N-gram certainty, the signal everything else
-  hangs off. A non-trivial `c_std` means the controller is discriminating
-  between tokens rather than emitting a constant.
-- `c'_mean` — the PID-enriched certainty that reaches the last layer.
-- `gate_l0` vs `gate_lN` — DepthGate closing harder at layer 0 than at the top
-  is the anti-drowning behaviour the paper describes.
-- `span` — mean SpanCtrl receptive field, contracting as budget pressure comes
+- `c_mean` / `c_std` — raw N-gram certainty `c_i`; a non-trivial `c_std` shows
+  the controller discriminating across tokens rather than collapsing to a
+  constant.
+- `c'_mean` — refined certainty reaching the top layer.
+- `gate_l0` vs. `gate_lN` — `ResidualGate` closing tighter in early layers than
+  at the top.
+- `span` — mean `SpanCtrl` receptive field, contracting as budget pressure turns
   on in stage 2.
-- `P` / `I` / `D` — the PID terms at the last layer.
+- `P` / `I` / `D` — predictive-reactive feedback terms at the last layer.
 
-The stage banners show the curriculum switching modules on. At the end, PID runs
-also print the learned per-layer `wP / wI / wD / wc / b`, so you can see which
-control terms the model actually picked up:
+At completion, PID runs also print the learned `(wP, wI, wD, wc, bias)` weights.
+For partial-feedback rungs (`pid_p_only`, `pid_pi`, `pid_pd`),
+`freeze_pid_terms()` in the demo holds the excluded terms at zero so each rung
+matches its definition in Table 11 / Appendix A.10.
 
-```
-learned PID weights, layer 0 → L-1 (the last layer's enriched certainty feeds
-no further layer, so it stays at its passthrough init):
-  wP    -0.0113  -0.0149  -0.0127  +0.0000
-  wI    -0.0135  -0.0147  -0.0126  +0.0000
-  wD    +0.0000  +0.0000  +0.0000  +0.0000     <- frozen: this is the PI rung
-  wc    +0.9900  +0.9823  +0.9846  +1.0000
-  bias  -0.0100  -0.0151  -0.0126  +0.0000
-```
+---
 
-The `pid_p_only` / `pid_pi` / `pid_pd` rungs are defined by holding the excluded
-terms at zero. The ablation factories construct all five scalars learnable and
-document the freezing as the caller's responsibility;
-`freeze_pid_terms()` in the demo applies it, and the header line tells you which
-terms were frozen for the rung you ran.
+## Repository Layout
 
-Read all of this as a mechanism trace rather than as evidence. A 3M-parameter
-character-level model is far too small for the depth-attenuation effect the
-paper is about, and at a few hundred steps the five PID scalars have barely
-moved off their passthrough initialization — so the ladder rungs will *not*
-separate on perplexity here, and they aren't supposed to.
-
-## Layout
-
-```
+```text
 src/
-  ngram_embedding/         N-gram + Over-Encoding embedding (prior work)
-  certainty_controller/    the shared certainty signal c_i
-  depth_gate/              DepthGate  — depth axis, residual write
-  embedding_reinjection/   CCEI       — depth axis, re-injection
-  span_ctrl/               SpanCtrl   — sequence axis, receptive field
-  align_bias/              AlignBias  — sequence axis, alignment prior
-  attention_entropy/       PID controller + the earlier AEC
-  layer_skip/              inference-time adaptive depth + threshold calibration
-  dense_connections/       CCDC (negative result, appendix)
-  toy_transformer/         attention (incl. both entropy paths), RoPE, FFN, block
-  longitudinal_attention/  config, integrated layer, full model, outputs
-  training/                combined objective + 5-stage curriculum
+  ngram_embedding/         Over-Encoding N-gram embedding backbone
+  certainty_controller/    Certainty head producing c_i (Sec. 3.1)
+  depth_gate/              ResidualGate — depth axis, gated attention write (Sec. 3.2)
+  embedding_reinjection/   LocalRecall (CCEI) — depth axis, e_0 re-injection (Sec. 3.2)
+  span_ctrl/               SpanCtrl — sequence axis, adaptive span (Sec. 3.3)
+  align_bias/              LocalBias — sequence axis, distance penalty (Sec. 3.3)
+  attention_entropy/       Predictive-reactive PID refinement + legacy AEC (Sec. 3.4)
+  layer_skip/              Optional inference-time skipping + threshold calibration (Sec. 4.4)
+  dense_connections/       CCDC — documented negative result (App. A.9)
+  toy_transformer/         CausalSelfAttention (LSE & exact entropy), RoPE, FFN, block
+  longitudinal_attention/  Config, integrated layer, full model, structured outputs
+  training/                Combined objective + 5-stage curriculum (Sec. 3.5)
   experiment/              ExperimentConfig, ablation factories, complexity ladder
-  certainty_source/        pluggable control signals          [ahead of the paper]
-  dense_longitudinal/      the framework on a dense backbone  [ahead of the paper]
-  introspection/           derived spec, tracer, provenance   [ahead of the paper]
-examples/train_demo.py       compact reference trainer — the sample training code
-examples/architecture_spec.py  execution-verified architecture specification
-tests/                       464 unit and property tests over the above
-data/shakespeare.txt       public-domain corpus, demo only
+  certainty_source/        Pluggable control-signal front ends (App. A.2 + exploratory)
+  dense_longitudinal/      Ordinary-Transformer extension reusing the same layers (App. A.2)
+  introspection/           Executable architecture spec, tracer, LocalRecall provenance (App. A.8)
+examples/
+  train_demo.py            Compact laptop reference trainer
+  architecture_spec.py     Execution-verified architecture specification CLI
+tests/                     464 unit and property tests
+data/shakespeare.txt       Public-domain corpus (demo only)
 ```
 
-## Not in this release
+---
 
-The itemized version of "what's not here" above, so that nothing looks like an
-accidental omission:
+## Ongoing & Future Directions
 
-- production `Trainer` (FSDP, activation checkpointing, bf16, gradient
-  accumulation, checkpoint/resume, preemption handling)
-- data pipeline (BPE training, pre-tokenization, memmap shards, streaming loader)
-- diagnostics and plotting (norm-ratio curves, gate heatmaps, PID-term plots)
-- benchmark harness, run matrix, and the large-model YAML configs
-- trained checkpoints and weights
-- the analysis scripts that generate the paper's figures and tables
+- **Blocked / fused `SpanCtrl` kernel:** The reference implementation
+  materializes a dense `(B, H, T, T)` soft mask, which is readable and matches
+  the training runs; a grouped/blocked kernel implementation (Appendix A.5) is
+  in progress to translate narrow spans into direct attention FLOP savings.
+- **Ordinary (non-N-gram) Transformers at scale:** Appendix A.2 reports a
+  single-seed 350M pilot (`−3.8%` to `−4.8%` PPL) using `src/certainty_source/`
+  and `src/dense_longitudinal/`; multi-seed and larger-scale evaluation on dense
+  backbones remains open.
+- **Per-head certainty & sparse activations:** Extending the shared per-token
+  scalar to per-head variants and exploring certainty-modulated sparse
+  activations (Appendix A.11).
+- **Multi-seed scaling & longer contexts:** Extending evaluation beyond single
+  seeds at 2.8B/3.93B and beyond the 2,048-token pretraining length.
+
+---
 
 ## Notes
 
-- Tested on Python 3.10 with PyTorch 2.10, CPU and CUDA. PyTorch is the only
-  runtime dependency; `pytest` and `hypothesis` are needed for the tests.
-- `data/shakespeare.txt` is the standard public-domain tiny-Shakespeare corpus,
-  included only so the demo runs offline with no download step.
-- The distributed / mixed-precision / resilience fields on `ExperimentConfig`
-  are kept verbatim so the ablation factories resolve exactly as they do in the
-  paper's runs; the compact trainer here reads only the model, curriculum,
-  optimizer and loss-weight fields.
-- Layer skipping is inference-only and its threshold is meant to be calibrated
-  on held-out data from a trained model (`src/layer_skip/calibration.py`), so
-  the demo doesn't exercise it — adaptive depth is not a meaningful question at
-  this scale.
+- Tested on Python 3.10+ with PyTorch 2.x on CPU and CUDA (`torch` is the only
+  runtime dependency; `pytest` and `hypothesis` are required for the test
+  suite). Paper-scale training runs used PyTorch 2.3.1, CUDA 12.1, BF16, and
+  FlashAttention-2 (Appendix C.1).
+- `data/shakespeare.txt` is the public-domain tiny-Shakespeare corpus, bundled
+  solely so the demo runs offline with no download step.
+- Distributed / mixed-precision / resilience fields on `ExperimentConfig` are
+  preserved verbatim so ablation factories match the full-scale configs; the
+  compact demo trainer reads only the model, curriculum, optimizer, and
+  loss-weight fields.
+- Optional layer skipping (`src/layer_skip/`) is inference-only and requires a
+  threshold calibrated on held-out data from a trained model
+  (`calibrate_skip_threshold`), so the 3M demo does not exercise it.
+
+---
+
+## Acknowledgments
+
+<table>
+<thead>
+<tr>
+<th align="left">Special Thanks — <a href="https://modal.com">Modal</a> Academic Program</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+
+We would like to pay **special thanks to [Modal](https://modal.com)** for their
+continuous support through the **Modal Academic Program**. Their generous
+compute credits and responsive platform support have been instrumental in
+enabling our model training, ablation studies, and ongoing research iterations.
+
+</td>
+</tr>
+<tr>
+<td>
+
+**Additional Funding & Compute Resources**
+
+- **National Science Foundation (NSF):** Supported under **Grant No. #2451605**.
+- **National Artificial Intelligence Research Resource (NAIRR) Pilot:** We
+  gratefully acknowledge the computing resources and support provided under
+  **Award No. 250100**.
+
+</td>
+</tr>
+</tbody>
+</table>
+
+---
+
+## Citation
+
+If you find this work or codebase useful, please cite our ICLR 2027 paper:
+
+```bibtex
+@inproceedings{zhang2027context,
+  title     = {Context-Demand-Aware Control for N-gram Transformers},
+  author    = {Zhang, Wuyang and Pham, Que Anh and Doiphode, Sonal Dattraj and Pei, Shichao},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2027}
+}
+```
+
+---
 
 ## License
 
